@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Phira Web Viewer (unofficial)</title>
+<title>PhiChartViewer (unofficial)</title>
 <style>
 :root{color-scheme:dark;--bg:#0b0d12;--fg:#e8eaf0;--mut:#9aa3b2;--acc:#4cc2ff;--panel:#151922;--line:#262c3a}
 *{box-sizing:border-box}
@@ -34,9 +34,10 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
 
 <section id="warn" class="screen">
   <div class="card warn">
-    <h1>AI-assisted coding warning</h1>
+    <h1>PhiChartViewer</h1>
+    <h2>AI-assisted coding warning</h2>
     <p>This page was written with the help of an AI model (Claude, by Anthropic). It is a from-scratch reimplementation based on reading the open Phira-Pro source and a few sample charts. It may contain bugs, and it does not match the real game exactly.</p>
-    <p>It is an <b>unofficial, unaffiliated</b> fan project. It is not Phira, not Phira Pro, and it does not use any activation system or server.</p>
+    <p>It is a <b>viewer only</b>: it shows charts but cannot be played with touch. It is an <b>unofficial, unaffiliated</b> fan project. It is not Phira, not Phira Pro, and it does not use any activation system or server.</p>
     <p class="mut">Charts and audio you open are read locally in your browser and are never uploaded. Only open files you have the right to use.</p>
     <p><button id="ok" class="primary">I understand</button></p>
   </div>
@@ -44,7 +45,8 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
 
 <section id="load" class="screen" hidden>
   <div class="card">
-    <h1>Chart loader</h1>
+    <h1>PhiChartViewer</h1>
+    <h2>Chart loader</h2>
     <p class="mut">Supports official-format charts (<code>formatVersion</code> 3) including the <code>blockAreaList</code> noise field.</p>
     <label for="chartFile">Chart (.json)</label>
     <input id="chartFile" type="file" accept=".json,application/json">
@@ -65,6 +67,9 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
     </div>
     <div class="bar">
       <label><input id="nf" type="checkbox" checked> Noise field</label>
+      <label>Speed
+        <select id="rt"><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
+      </label>
       <label>Color
         <select id="nc"><option value="red">Red</option><option value="purple">Purple</option><option value="blue">Blue</option></select>
       </label>
@@ -74,7 +79,7 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
   </div>
 </section>
 
-<footer>Unofficial fan viewer, GPL-3.0-or-later. <a id="src" href="https://github.com/LUN4R-CR45H/phira-web-unofficial">Source code</a></footer>
+<footer>PhiChartViewer, an unofficial fan viewer, GPL-3.0-or-later. <a id="src" href="https://github.com/LUN4R-CR45H/PhiChartViewer">Source code</a></footer>
 
 <script>
 "use strict";
@@ -83,7 +88,7 @@ const W = 1280, H = 720, ASPECT = W / H;
 const U = 0.6 * H;            // screen height fraction per (speed x second); tune here if scroll speed looks off
 const NOTE_W = 0.118 * W, NOTE_H = 0.022 * H, POS_K = 0.05625 * W;
 const cv = $('cv'), ctx = cv.getContext('2d');
-let chart = null, audio = null, playing = false, base = 0, clk = 0, raf = 0;
+let chart = null, audio = null, playing = false, base = 0, clk = 0, raf = 0, rate = 1;
 
 /* ---------- screens ---------- */
 $('ok').onclick = () => { $('warn').hidden = true; $('load').hidden = false; };
@@ -97,6 +102,7 @@ $('start').onclick = async () => {
   if (audio) { audio.pause(); URL.revokeObjectURL(audio.src); }
   audio = a ? new Audio(URL.createObjectURL(a)) : null;
   base = 0; playing = false;
+  if (audio) audio.playbackRate = rate;
   if (audio) audio.onloadedmetadata = () => { $('seek').max = duration(); };
   $('load').hidden = true; $('play').hidden = false;
   $('info').textContent = chart.lines.length + ' lines, ' + chart.noteCount + ' notes, ' + chart.blocks.length + ' noise fields';
@@ -105,7 +111,8 @@ $('start').onclick = async () => {
 };
 
 /* ---------- clock ---------- */
-const now = () => audio ? audio.currentTime : base + (playing ? (performance.now() - clk) / 1000 : 0);
+const now = () => audio ? audio.currentTime : base + (playing ? (performance.now() - clk) / 1000 * rate : 0);
+$('rt').onchange = e => { const was = now(); rate = +e.target.value; if (audio) audio.playbackRate = rate; else { base = was; clk = performance.now(); } };
 function duration() { return audio && isFinite(audio.duration) ? audio.duration : chart.end; }
 function play() { if (audio) audio.play(); else clk = performance.now(); playing = true; $('pp').textContent = 'Pause'; }
 function stop() { if (!playing) return; if (audio) audio.pause(); else base = now(); playing = false; $('pp').textContent = 'Play'; cancelAnimationFrame(raf); }
@@ -264,7 +271,7 @@ const NOTE_COL = { 1: '#4cc2ff', 2: '#ffe97a', 3: '#4cc2ff', 4: '#ff5c7a' };
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
 function drawNote(n, t, floor) {
   const sgn = n.below ? 1 : -1;
-  let d = (n.floor - floor) * n.speed;
+  let d = (n.floor - floor) * (n.type === 3 ? 1 : n.speed);   // hold heads scroll at speed 1; note speed only scales the body
   ctx.fillStyle = NOTE_COL[n.type] || '#fff';
   const x = n.pos * POS_K;
   if (n.type === 3) {
