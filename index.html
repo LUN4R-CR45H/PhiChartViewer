@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phira Web Viewer (unofficial)</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0d12;--fg:#e8eaf0;--mut:#9aa3b2;--acc:#4cc2ff;--panel:#151922;--line:#262c3a}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+[hidden]{display:none!important}
+.screen{max-width:640px;margin:0 auto;padding:28px 18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px}
+h1{font-size:22px;margin:0 0 6px}h2{font-size:17px;margin:0 0 10px}
+p{margin:8px 0}.mut{color:var(--mut);font-size:13px}
+.warn{border-color:#8a6a1f;background:#1d1a10}
+button,select{font:inherit;color:var(--fg);background:#202636;border:1px solid var(--line);border-radius:10px;padding:9px 14px;cursor:pointer}
+button.primary{background:var(--acc);color:#04202e;border-color:var(--acc);font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+label{display:block;margin:14px 0 4px;font-weight:600}
+input[type=file]{width:100%;color:var(--mut)}
+a{color:var(--acc)}
+#msg{color:#ff8a8a;min-height:1.4em;margin-top:10px}
+#play{padding:10px}
+#stage{max-width:1100px;margin:0 auto}
+canvas{display:block;width:100%;height:auto;background:#000;border-radius:10px;aspect-ratio:16/9}
+.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.bar input[type=range]{flex:1;min-width:160px}
+.bar label{margin:0;font-weight:400;display:flex;gap:6px;align-items:center}
+footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
+</style>
+</head>
+<body>
+
+<section id="warn" class="screen">
+  <div class="card warn">
+    <h1>AI-assisted coding warning</h1>
+    <p>This page was written with the help of an AI model (Claude, by Anthropic). It is a from-scratch reimplementation based on reading the open Phira-Pro source and a few sample charts. It may contain bugs, and it does not match the real game exactly.</p>
+    <p>It is an <b>unofficial, unaffiliated</b> fan project. It is not Phira, not Phira Pro, and it does not use any activation system or server.</p>
+    <p class="mut">Charts and audio you open are read locally in your browser and are never uploaded. Only open files you have the right to use.</p>
+    <p><button id="ok" class="primary">I understand</button></p>
+  </div>
+</section>
+
+<section id="load" class="screen" hidden>
+  <div class="card">
+    <h1>Chart loader</h1>
+    <p class="mut">Supports official-format charts (<code>formatVersion</code> 3) including the <code>blockAreaList</code> noise field.</p>
+    <label for="chartFile">Chart (.json)</label>
+    <input id="chartFile" type="file" accept=".json,application/json">
+    <label for="audioFile">Music (optional)</label>
+    <input id="audioFile" type="file" accept="audio/*">
+    <p style="margin-top:18px"><button id="start" class="primary">Load chart</button></p>
+    <div id="msg"></div>
+  </div>
+</section>
+
+<section id="play" hidden>
+  <div id="stage">
+    <canvas id="cv" width="1280" height="720"></canvas>
+    <div class="bar">
+      <button id="pp">Play</button>
+      <input id="seek" type="range" min="0" max="100" step="0.01" value="0">
+      <span id="tm" class="mut">0:00 / 0:00</span>
+    </div>
+    <div class="bar">
+      <label><input id="nf" type="checkbox" checked> Noise field</label>
+      <label>Color
+        <select id="nc"><option value="red">Red</option><option value="purple">Purple</option><option value="blue">Blue</option></select>
+      </label>
+      <span id="info" class="mut"></span>
+      <button id="back" style="margin-left:auto">Load another</button>
+    </div>
+  </div>
+</section>
+
+<footer>Unofficial fan viewer, GPL-3.0-or-later. <a id="src" href="https://github.com/LUN4R-CR45H/phira-web-unofficial">Source code</a></footer>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const W = 1280, H = 720, ASPECT = W / H;
+const U = 0.6 * H;            // screen height fraction per (speed x second); tune here if scroll speed looks off
+const NOTE_W = 0.118 * W, NOTE_H = 0.022 * H, POS_K = 0.05625 * W;
+const cv = $('cv'), ctx = cv.getContext('2d');
+let chart = null, audio = null, playing = false, base = 0, clk = 0, raf = 0;
+
+/* ---------- screens ---------- */
+$('ok').onclick = () => { $('warn').hidden = true; $('load').hidden = false; };
+$('back').onclick = () => { stop(); $('play').hidden = true; $('load').hidden = false; };
+$('start').onclick = async () => {
+  const f = $('chartFile').files[0], a = $('audioFile').files[0], msg = $('msg');
+  msg.textContent = '';
+  if (!f) { msg.textContent = 'Choose a chart .json file first.'; return; }
+  try { chart = parseChart(JSON.parse(await f.text())); }
+  catch (e) { msg.textContent = 'Could not read the chart: ' + e.message; return; }
+  if (audio) { audio.pause(); URL.revokeObjectURL(audio.src); }
+  audio = a ? new Audio(URL.createObjectURL(a)) : null;
+  base = 0; playing = false;
+  if (audio) audio.onloadedmetadata = () => { $('seek').max = duration(); };
+  $('load').hidden = true; $('play').hidden = false;
+  $('info').textContent = chart.lines.length + ' lines, ' + chart.noteCount + ' notes, ' + chart.blocks.length + ' noise fields';
+  $('seek').max = duration(); $('pp').textContent = 'Play';
+  cancelAnimationFrame(raf); loop();
+};
+
+/* ---------- clock ---------- */
+const now = () => audio ? audio.currentTime : base + (playing ? (performance.now() - clk) / 1000 : 0);
+function duration() { return audio && isFinite(audio.duration) ? audio.duration : chart.end; }
+function play() { if (audio) audio.play(); else clk = performance.now(); playing = true; $('pp').textContent = 'Pause'; }
+function stop() { if (!playing) return; if (audio) audio.pause(); else base = now(); playing = false; $('pp').textContent = 'Play'; cancelAnimationFrame(raf); }
+$('pp').onclick = () => { if (playing) { stop(); render(); } else { play(); cancelAnimationFrame(raf); loop(); } };
+$('seek').oninput = e => { const v = +e.target.value; if (audio) audio.currentTime = v; else { base = v; clk = performance.now(); } render(); };
+addEventListener('keydown', e => { if (e.code === 'Space' && !$('play').hidden) { e.preventDefault(); $('pp').click(); } });
+$('nf').onchange = $('nc').onchange = () => render();
+
+/* ---------- chart parsing ---------- */
+function parseChart(raw) {
+  if (raw.formatVersion !== 3) throw new Error('only formatVersion 3 is supported (found ' + raw.formatVersion + ')');
+  let noteCount = 0, end = 0;
+  const hits = [];
+  const lines = raw.judgeLineList.map((l, li) => {
+    const r = 60 / 32 / l.bpm;
+    const mv = (l.judgeLineMoveEvents || []).map(e => ({ s: e.startTime * r, e: e.endTime * r, a: e.start, b: e.end, c: e.start2, d: e.end2 }));
+    const ro = (l.judgeLineRotateEvents || []).map(e => ({ s: e.startTime * r, e: e.endTime * r, a: e.start, b: e.end }));
+    const al = (l.judgeLineDisappearEvents || []).map(e => ({ s: e.startTime * r, e: e.endTime * r, a: e.start, b: e.end }));
+    const sp = (l.speedEvents || []).map(e => ({ s: e.startTime * r, e: e.endTime * r, v: e.value, f: 0 }));
+    for (let i = 1; i < sp.length; i++) sp[i].f = sp[i - 1].f + sp[i - 1].v * (sp[i].s - sp[i - 1].s);
+    const mk = below => n => ({ type: n.type, time: n.time * r, pos: n.positionX, hold: n.holdTime * r, speed: n.speed, floor: n.floorPosition, below });
+    const notes = (l.notesAbove || []).map(mk(false)).concat((l.notesBelow || []).map(mk(true)));
+    notes.sort((a, b) => a.time - b.time);
+    for (const n of notes) {
+      noteCount++; end = Math.max(end, n.time + n.hold);
+      hits.push({ t: n.time, li, pos: n.pos });
+    }
+    return { mv, ro, al, sp, notes };
+  });
+  hits.sort((a, b) => a.t - b.t);
+  return { lines, hits, noteCount, end: end + 3, offset: raw.offset || 0, blocks: parseBlocks(raw) };
+}
+
+function lastIdx(arr, t, key) { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; if (key(arr[m]) <= t) lo = m + 1; else hi = m; } return lo - 1; }
+function lerpEv(arr, t, ka, kb) {
+  if (!arr.length) return 0;
+  let i = lastIdx(arr, t, e => e.s); if (i < 0) i = 0;
+  const e = arr[i]; if (t >= e.e || e.e <= e.s) return e[kb];
+  return e[ka] + (e[kb] - e[ka]) * Math.max(0, (t - e.s) / (e.e - e.s));
+}
+function pose(L, t) {
+  const sp = L.sp; let floor = 0;
+  const i = lastIdx(sp, t, e => e.s); if (i >= 0) floor = sp[i].f + sp[i].v * (t - sp[i].s);
+  return { x: lerpEv(L.mv, t, 'a', 'b'), y: lerpEv(L.mv, t, 'c', 'd'), rot: lerpEv(L.ro, t, 'a', 'b'), a: lerpEv(L.al, t, 'a', 'b'), floor };
+}
+
+/* ---------- noise field (blockAreaList) ---------- */
+function parseBlocks(raw) {
+  const V = (o, d) => o ? o : d;
+  return (raw.blockAreaList || []).map(b => ({
+    tr: V(b.topRightPercentage, { x: 1, y: 1 }), bl: V(b.bottomLeftPercentage, { x: 0, y: 0 }),
+    ap: b.appearTime, en: b.enableTime, di: b.disableTime, dp: b.disappearTime, sub: !!b.isSubtract,
+    rot: (b.rotateEvents || []).map(e => ({ ax: e.anchor.x, ay: e.anchor.y, t: e.time, k: e.easeType, v: e.rotation })),
+    mov: (b.moveEvents || []).map(e => ({ x: e.endPosition.x, y: e.endPosition.y, t: e.time, kx: e.easeTypeX, ky: e.easeTypeY })),
+    scl: (b.scaleEvents || []).map(e => ({ ax: e.anchor.x, ay: e.anchor.y, t: e.time, kx: e.easeTypeX, ky: e.easeTypeY, x: e.scale.x, y: e.scale.y }))
+  }));
+}
+// ease 0 linear, 1..12 in/out/inout quad..quint, 13 hold start, 14 jump to end
+function ease(k, u) {
+  u = Math.min(1, Math.max(0, u));
+  if (k === 13) return 0; if (k === 14) return 1; if (!(k >= 1 && k <= 12)) return u;
+  const p = Math.floor((k - 1) / 3) + 2, m = (k - 1) % 3;
+  if (m === 0) return u ** p; if (m === 1) return 1 - (1 - u) ** p;
+  return u < .5 ? (1 << (p - 1)) * u ** p : 1 - (2 - 2 * u) ** p / 2;
+}
+const norm = (a, b, t) => b > a ? (t - a) / (b - a) : 1;
+const li = (arr, t) => lastIdx(arr, t, e => e.t);
+function phase(b, t) { return t < b.ap || t >= b.dp ? 0 : (t >= b.en && t < b.di ? 2 : 1); } // 0 hidden, 1 disabled(warning), 2 active
+function transform(b, t) {
+  const P = (x, y) => [2 * x - 1, (2 * y - 1) / ASPECT];
+  const bl = P(b.bl.x, b.bl.y), tr = P(b.tr.x, b.tr.y);
+  const bw = tr[0] - bl[0], bh = tr[1] - bl[1];
+  const c0 = [(bl[0] + tr[0]) / 2, (bl[1] + tr[1]) / 2]; let c = c0.slice();
+  // scale at t
+  let sc = [1, 1]; const S = b.scl, i = li(S, t);
+  if (i >= 0) {
+    if (i + 1 >= S.length) sc = [S[i].x, S[i].y];
+    else { const p = S[i], q = S[i + 1], n = norm(p.t, q.t, t); sc = [p.x + ease(p.kx, n) * (q.x - p.x), p.y + ease(p.ky, n) * (q.y - p.y)]; }
+  }
+  const div = (a, d) => Math.abs(d) < 1e-45 ? 1 : a / d;
+  const scaleC = (ctr, an, nx, ny, cx, cy) => [an[0] + div(nx, cx) * (ctr[0] - an[0]), an[1] + div(ny, cy) * (ctr[1] - an[1])];
+  if (i >= 0) {
+    for (let k = 0; k < i; k++) c = scaleC(c, P(S[k].ax, S[k].ay), S[k + 1].x, S[k + 1].y, S[k].x, S[k].y);
+    if (i + 1 < S.length) c = scaleC(c, P(S[i].ax, S[i].ay), sc[0], sc[1], S[i].x, S[i].y);
+  }
+  // rotation at t
+  let rot = 0; const R = b.rot, j = li(R, t);
+  if (j >= 0) {
+    if (j + 1 >= R.length) rot = R[j].v;
+    else rot = R[j].v + ease(R[j].k, norm(R[j].t, R[j + 1].t, t)) * (R[j + 1].v - R[j].v);
+  }
+  const rotC = (ctr, an, deg) => { const a = deg * Math.PI / 180, s = Math.sin(a), co = Math.cos(a), dx = ctr[0] - an[0], dy = ctr[1] - an[1]; return [an[0] + co * dx - s * dy, an[1] + s * dx + co * dy]; };
+  if (j >= 0) {
+    for (let k = 0; k < j; k++) c = rotC(c, P(R[k].ax, R[k].ay), R[k + 1].v - R[k].v);
+    if (j + 1 < R.length) c = rotC(c, P(R[j].ax, R[j].ay), rot - R[j].v);
+  }
+  // move
+  const M = b.mov, m = li(M, t);
+  if (m >= 0) {
+    let p;
+    if (m + 1 >= M.length) p = [M[m].x, M[m].y];
+    else { const a = M[m], z = M[m + 1], n = norm(a.t, z.t, t); p = [a.x + ease(a.kx, n) * (z.x - a.x), a.y + ease(a.ky, n) * (z.y - a.y)]; }
+    const mc = P(p[0], p[1]); c = [c[0] + mc[0] - c0[0], c[1] + mc[1] - c0[1]];
+  }
+  return { c, rot, s: [Math.abs(bw * sc[0]), Math.abs(bh * sc[1])] };
+}
+
+const MW = Math.ceil(W / 6), MH = Math.ceil(H / 6);       // low-res buffer gives the chunky pixel look
+const mask = Object.assign(document.createElement('canvas'), { width: MW, height: MH }), mctx = mask.getContext('2d', { willReadFrequently: true });
+const out = Object.assign(document.createElement('canvas'), { width: MW, height: MH }), octx = out.getContext('2d');
+const COLORS = { red: [255, 84, 84], purple: [168, 85, 247], blue: [76, 150, 255] };
+const hash = (x, y, z) => { let h = (x * 374761393 + y * 668265263 + z * 2147483647) | 0; h = (h ^ (h >>> 13)) * 1274126177 | 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+
+function renderField(t) {
+  const zs = chart.blocks.filter(b => phase(b, t) > 0);
+  if (!zs.length) return;
+  mctx.clearRect(0, 0, MW, MH);
+  const k = MW / 2;
+  const draw = b => {
+    const tf = transform(b, t), ph = phase(b, t);
+    mctx.save();
+    mctx.globalAlpha = ph === 2 ? 1 : 0.3 * Math.min(1, (t - b.ap) / 0.5);
+    mctx.translate((tf.c[0] + 1) / 2 * MW, MH / 2 - tf.c[1] * k);
+    mctx.rotate(-tf.rot * Math.PI / 180);
+    mctx.fillStyle = '#fff';
+    mctx.fillRect(-tf.s[0] * k / 2, -tf.s[1] * k / 2, tf.s[0] * k, tf.s[1] * k);
+    mctx.restore();
+  };
+  mctx.globalCompositeOperation = 'source-over'; zs.filter(b => !b.sub).forEach(draw);
+  mctx.globalCompositeOperation = 'xor'; zs.filter(b => b.sub).forEach(draw);   // subtract areas toggle coverage (even-odd)
+  mctx.globalCompositeOperation = 'source-over';
+  const src = mctx.getImageData(0, 0, MW, MH), d = src.data, img = octx.createImageData(MW, MH), o = img.data;
+  const col = COLORS[$('nc').value], fr = Math.floor(t * 14), fl = Math.floor(t * 24);
+  const A = (x, y) => x < 0 || y < 0 || x >= MW || y >= MH ? 0 : d[(y * MW + x) * 4 + 3] / 255;
+  for (let y = 0; y < MH; y++) for (let x = 0; x < MW; x++) {
+    const a = A(x, y); if (a < 0.05) continue;
+    const edge = Math.min(A(x - 1, y), A(x + 1, y), A(x, y - 1), A(x, y + 1)) < 0.05;
+    const n = 0.7 + 0.3 * hash(x >> 1, y >> 1, fl);
+    let r = col[0], g = col[1], b = col[2], al = a * 0.45 * n;
+    if (edge) { r = Math.min(255, r + 70); g = Math.min(255, g + 70); b = Math.min(255, b + 70); al = a * 0.95; }
+    else if (a > 0.5 && hash(x, y, fr) < 0.005) { r = g = b = 255; al = 0.95; }
+    const p = (y * MW + x) * 4; o[p] = r; o[p + 1] = g; o[p + 2] = b; o[p + 3] = al * 255;
+  }
+  octx.putImageData(img, 0, 0);
+  ctx.save(); ctx.imageSmoothingEnabled = false;
+  const rh = H / MH;
+  for (let y = 0; y < MH; y++) {                          // glitchy horizontal displacement bands
+    const g = hash(y >> 1, fr, 7) < 0.18 ? (hash(y, fr, 3) - 0.5) * 7 : 0;
+    ctx.drawImage(out, 0, y, MW, 1, g * (W / MW), y * rh, W, rh + 1);
+  }
+  ctx.restore();
+}
+
+/* ---------- drawing ---------- */
+const NOTE_COL = { 1: '#4cc2ff', 2: '#ffe97a', 3: '#4cc2ff', 4: '#ff5c7a' };
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
+function drawNote(n, t, floor) {
+  const sgn = n.below ? 1 : -1;
+  let d = (n.floor - floor) * n.speed;
+  ctx.fillStyle = NOTE_COL[n.type] || '#fff';
+  const x = n.pos * POS_K;
+  if (n.type === 3) {
+    const endT = n.time + n.hold; if (t > endT) return;
+    let len = n.hold * n.speed;
+    if (t >= n.time) { len = (endT - t) * n.speed; d = 0; }
+    if (d * U > H * 2.5) return;
+    const y1 = sgn * d * U, y2 = sgn * (d + len) * U;
+    ctx.globalAlpha = 0.7; ctx.fillRect(x - NOTE_W * 0.42, Math.min(y1, y2), NOTE_W * 0.84, Math.abs(y2 - y1)); ctx.globalAlpha = 1;
+    rr(x - NOTE_W / 2, y1 - NOTE_H / 2, NOTE_W, NOTE_H, 4);
+    return;
+  }
+  if (t > n.time || d < 0 || d * U > H * 2.5) return;
+  rr(x - NOTE_W / 2, sgn * d * U - NOTE_H / 2, NOTE_W, NOTE_H, 4);
+}
+function drawHits(t) {
+  const h = chart.hits; let i = lastIdx(h, t - 0.3, e => e.t) + 1;
+  for (; i < h.length && h[i].t <= t; i++) {
+    const e = h[i], L = chart.lines[e.li], p = pose(L, e.t), k = (t - e.t) / 0.3;
+    const lx = e.pos * POS_K, a = -p.rot * Math.PI / 180;
+    ctx.globalAlpha = 1 - k; ctx.strokeStyle = '#ffe9a8'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(p.x * W + lx * Math.cos(a), (1 - p.y) * H + lx * Math.sin(a), 20 + 50 * k, 0, 7); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+function render() {
+  if (!chart) return;
+  const tc = now() - chart.offset, t = tc;
+  ctx.fillStyle = '#0a0c12'; ctx.fillRect(0, 0, W, H);
+  if ($('nf').checked) renderField(t);
+  for (const L of chart.lines) {
+    const p = pose(L, t);
+    ctx.save(); ctx.translate(p.x * W, (1 - p.y) * H); ctx.rotate(-p.rot * Math.PI / 180);
+    if (p.a > 0.01) { ctx.globalAlpha = Math.min(1, p.a); ctx.fillStyle = '#fff6b8'; ctx.fillRect(-W * 3, -2, W * 6, 4); }
+    ctx.globalAlpha = 1;
+    for (const n of L.notes) drawNote(n, t, p.floor);
+    ctx.restore();
+  }
+  drawHits(t);
+  const dur = duration(), f = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+  $('tm').textContent = f(Math.max(0, now())) + ' / ' + f(dur);
+  if (document.activeElement !== $('seek')) $('seek').value = now();
+}
+function loop() { render(); if (playing && now() < duration()) raf = requestAnimationFrame(loop); else if (playing) stop(); }
+</script>
+</body>
+</html>
