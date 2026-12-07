@@ -23,6 +23,8 @@ a{color:var(--acc)}
 #msg{color:#ff8a8a;min-height:1.4em;margin-top:10px}
 #play{padding:10px}
 #stage{max-width:1100px;margin:0 auto}
+canvas:fullscreen{width:100vw;height:100vh;object-fit:contain;border-radius:0}
+canvas:-webkit-full-screen{width:100vw;height:100vh;object-fit:contain;border-radius:0}
 canvas{display:block;width:100%;height:auto;background:#000;border-radius:10px;aspect-ratio:16/9}
 .bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
 .bar input[type=range]{flex:1;min-width:160px}
@@ -70,6 +72,10 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
       <label>Speed
         <select id="rt"><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
       </label>
+      <label>Aspect
+        <select id="ar"><option value="16:9">16:9</option><option value="16:10">16:10</option><option value="3:4">3:4</option><option value="3:2">3:2</option></select>
+      </label>
+      <button id="fs">Fullscreen</button>
       <label>Color
         <select id="nc"><option value="red">Red</option><option value="purple">Purple</option><option value="blue">Blue</option></select>
       </label>
@@ -84,9 +90,7 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const W = 1280, H = 720, ASPECT = W / H;
-const U = 0.6 * H;            // screen height fraction per (speed x second); tune here if scroll speed looks off
-const NOTE_W = 0.118 * W, NOTE_H = 0.022 * H, POS_K = 0.05625 * W;
+let W = 1280, H = 720, ASPECT = W / H, U, NOTE_W, NOTE_H, POS_K;   // set by setAspect()
 const cv = $('cv'), ctx = cv.getContext('2d');
 let chart = null, audio = null, playing = false, base = 0, clk = 0, raf = 0, rate = 1;
 
@@ -110,6 +114,24 @@ $('start').onclick = async () => {
   cancelAnimationFrame(raf); loop();
 };
 
+/* ---------- aspect + fullscreen ---------- */
+function setAspect(aw, ah) {
+  H = 720; W = Math.round(H * aw / ah); ASPECT = W / H;
+  U = 0.6 * H;                 // screen height fraction per (speed x second); tune here if scroll speed looks off
+  NOTE_W = 0.118 * W; NOTE_H = 0.022 * H; POS_K = 0.05625 * W;
+  cv.width = W; cv.height = H; cv.style.aspectRatio = W + ' / ' + H;
+  MW = Math.ceil(W / 6); MH = Math.ceil(H / 6);
+  mask.width = out.width = MW; mask.height = out.height = MH;
+  if (chart) render();
+}
+function toggleFs() {
+  if (document.fullscreenElement || document.webkitFullscreenElement) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  else (cv.requestFullscreen || cv.webkitRequestFullscreen).call(cv);
+}
+$('ar').onchange = e => { const [a, b] = e.target.value.split(':').map(Number); setAspect(a, b); };
+$('fs').onclick = toggleFs;
+cv.onclick = () => { if (document.fullscreenElement || document.webkitFullscreenElement) $('pp').click(); };
+
 /* ---------- clock ---------- */
 const now = () => audio ? audio.currentTime : base + (playing ? (performance.now() - clk) / 1000 * rate : 0);
 $('rt').onchange = e => { const was = now(); rate = +e.target.value; if (audio) audio.playbackRate = rate; else { base = was; clk = performance.now(); } };
@@ -118,7 +140,7 @@ function play() { if (audio) audio.play(); else clk = performance.now(); playing
 function stop() { if (!playing) return; if (audio) audio.pause(); else base = now(); playing = false; $('pp').textContent = 'Play'; cancelAnimationFrame(raf); }
 $('pp').onclick = () => { if (playing) { stop(); render(); } else { play(); cancelAnimationFrame(raf); loop(); } };
 $('seek').oninput = e => { const v = +e.target.value; if (audio) audio.currentTime = v; else { base = v; clk = performance.now(); } render(); };
-addEventListener('keydown', e => { if (e.code === 'Space' && !$('play').hidden) { e.preventDefault(); $('pp').click(); } });
+addEventListener('keydown', e => { if ($('play').hidden) return; if (e.code === 'Space') { e.preventDefault(); $('pp').click(); } else if (e.code === 'KeyF') toggleFs(); });
 $('nf').onchange = $('nc').onchange = () => render();
 
 /* ---------- chart parsing ---------- */
@@ -220,7 +242,7 @@ function transform(b, t) {
   return { c, rot, s: [Math.abs(bw * sc[0]), Math.abs(bh * sc[1])] };
 }
 
-const MW = Math.ceil(W / 6), MH = Math.ceil(H / 6);       // low-res buffer gives the chunky pixel look
+let MW = 214, MH = 120;       // low-res buffer (1/6 scale) gives the chunky pixel look
 const mask = Object.assign(document.createElement('canvas'), { width: MW, height: MH }), mctx = mask.getContext('2d', { willReadFrequently: true });
 const out = Object.assign(document.createElement('canvas'), { width: MW, height: MH }), octx = out.getContext('2d');
 const COLORS = { red: [255, 84, 84], purple: [168, 85, 247], blue: [76, 150, 255] };
@@ -316,6 +338,7 @@ function render() {
   if (document.activeElement !== $('seek')) $('seek').value = now();
 }
 function loop() { render(); if (playing && now() < duration()) raf = requestAnimationFrame(loop); else if (playing) stop(); }
+setAspect(16, 9);
 </script>
 </body>
 </html>
