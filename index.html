@@ -49,12 +49,14 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
   <div class="card">
     <h1>PhiChartViewer</h1>
     <h2>Chart loader</h2>
-    <p class="mut">Supports official-format charts (<code>formatVersion</code> 3) including the <code>blockAreaList</code> noise field.</p>
+    <p class="mut">Supports official format 3 charts (<code>blockAreaList</code> noise fields) and RPE charts (noise fields made from <code>isSubtract0/1.png</code> lines).</p>
+    <p><button id="pkgBtn" class="primary">Import .pez / .zip package</button><input id="pkgFile" type="file" accept=".pez,.zip,application/zip,application/x-zip-compressed" hidden></p>
+    <p class="mut">A package loads the chart and its music together. Or pick the files separately:</p>
     <label for="chartFile">Chart (.json)</label>
     <input id="chartFile" type="file" accept=".json,application/json">
-    <label for="audioFile">Music (optional)</label>
-    <input id="audioFile" type="file" accept="audio/*">
-    <p style="margin-top:18px"><button id="start" class="primary">Load chart</button></p>
+    <label for="audioFile">Music (optional, the chart also plays without it)</label>
+    <input id="audioFile" type="file" accept="audio/*,.mp3,.ogg,.oga,.wav,.flac,.m4a,.aac,.opus">
+    <p style="margin-top:18px"><button id="start">Load chart</button></p>
     <div id="msg"></div>
   </div>
 </section>
@@ -97,22 +99,78 @@ let chart = null, audio = null, playing = false, base = 0, clk = 0, raf = 0, rat
 /* ---------- screens ---------- */
 $('ok').onclick = () => { $('warn').hidden = true; $('load').hidden = false; };
 $('back').onclick = () => { stop(); $('play').hidden = true; $('load').hidden = false; };
-$('start').onclick = async () => {
-  const f = $('chartFile').files[0], a = $('audioFile').files[0], msg = $('msg');
-  msg.textContent = '';
-  if (!f) { msg.textContent = 'Choose a chart .json file first.'; return; }
-  try { chart = parseChart(JSON.parse(await f.text())); }
-  catch (e) { msg.textContent = 'Could not read the chart: ' + e.message; return; }
+const say = m => { $('msg').textContent = m; };
+$('start').onclick = () => {
+  const f = $('chartFile').files[0];
+  if (!f) { say('Choose a chart .json file, or import a .pez / .zip package.'); return; }
+  return openChart(f.text(), $('audioFile').files[0]);
+};
+$('pkgBtn').onclick = () => $('pkgFile').click();
+$('pkgFile').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  say('Reading package...');
+  try { const k = await readPackage(f); await openChart(k.chart, k.audio); }
+  catch (err) { say('Could not read the package: ' + err.message); }
+};
+async function openChart(chartText, audioBlob) {
+  say('');
+  try { chart = parseChart(JSON.parse(await chartText)); }
+  catch (e) { say('Could not read the chart: ' + e.message); return; }
+  stop();
   if (audio) { audio.pause(); URL.revokeObjectURL(audio.src); }
-  audio = a ? new Audio(URL.createObjectURL(a)) : null;
-  base = 0; playing = false;
-  if (audio) audio.playbackRate = rate;
-  if (audio) audio.onloadedmetadata = () => { $('seek').max = duration(); };
+  audio = null; base = 0; playing = false;
+  if (audioBlob) {
+    const a = audio = new Audio(URL.createObjectURL(audioBlob));
+    a.playbackRate = rate;
+    a.onloadedmetadata = () => { if (audio === a) $('seek').max = duration(); };
+    a.onerror = () => { if (audio === a) dropAudio(); };
+  }
   $('load').hidden = true; $('play').hidden = false;
-  $('info').textContent = chart.lines.length + ' lines, ' + chart.noteCount + ' notes, ' + chart.blocks.length + ' noise fields';
+  $('info').textContent = chart.lines.length + ' lines, ' + chart.noteCount + ' notes, ' + chart.blocks.length + ' noise fields' + (audio ? '' : ', no music');
   $('seek').max = duration(); $('pp').textContent = 'Play';
   cancelAnimationFrame(raf); loop();
-};
+}
+// music that cannot be decoded: fall back to the internal clock so the chart still plays
+function dropAudio() {
+  stop(); URL.revokeObjectURL(audio.src); audio = null; base = 0;
+  $('seek').max = duration(); $('info').textContent += ' (music could not be decoded, playing without it)'; render();
+}
+
+/* ---------- .pez / .zip package (Phira-style: info.yml or RPE info.txt + chart + music) ---------- */
+const MIME = { mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/aac' };
+async function readZip(buf) {
+  const v = new DataView(buf), u8 = new Uint8Array(buf);
+  let e = u8.length - 22; while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('not a zip file');
+  const n = v.getUint16(e + 10, true); let p = v.getUint32(e + 16, true);
+  const files = {};
+  for (let i = 0; i < n && v.getUint32(p, true) === 0x02014b50; i++) {
+    const meth = v.getUint16(p + 10, true), csz = v.getUint32(p + 20, true), nl = v.getUint16(p + 28, true), xl = v.getUint16(p + 30, true), cl = v.getUint16(p + 32, true), off = v.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
+    p += 46 + nl + xl + cl;
+    if (name.endsWith('/') || /(^|\/)(__MACOSX\/|\._)/.test(name)) continue;
+    const lo = off + 30 + v.getUint16(off + 26, true) + v.getUint16(off + 28, true), raw = u8.subarray(lo, lo + csz);
+    files[name] = async () => {
+      if (meth === 0) return raw;
+      if (meth !== 8) throw new Error('unsupported zip compression in ' + name);
+      if (typeof DecompressionStream === 'undefined') throw new Error('this browser cannot unzip; extract the package and pick the files separately');
+      return new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+    };
+  }
+  return files;
+}
+async function readPackage(file) {
+  const z = await readZip(await file.arrayBuffer()), names = Object.keys(z);
+  const dec = async n => new TextDecoder().decode(await z[n]());
+  const info = names.find(n => /(^|\/)info\.(ya?ml|txt)$/i.test(n)), meta = info ? await dec(info) : '';
+  const key = re => { const m = meta.match(re); return m && m[1].trim().replace(/^["']|["']$/g, ''); };
+  const pick = w => w && names.find(n => n === w || n.endsWith('/' + w));
+  const cn = pick(key(/^\s*chart\s*:\s*(.+)$/im)) || names.find(n => /\.json$/i.test(n) && !/(^|\/)info\.json$/i.test(n));
+  const mn = pick(key(/^\s*(?:music|song)\s*:\s*(.+)$/im)) || names.find(n => /\.(mp3|ogg|oga|wav|flac|m4a|aac|opus)$/i.test(n));
+  if (!cn) throw new Error('no chart .json found inside');
+  const audio = mn ? new Blob([await z[mn]()], { type: MIME[mn.split('.').pop().toLowerCase()] || '' }) : null;
+  return { chart: await dec(cn), audio };
+}
 
 /* ---------- aspect + fullscreen ---------- */
 function setAspect(aw, ah) {
@@ -136,16 +194,22 @@ cv.onclick = () => { if (document.fullscreenElement || document.webkitFullscreen
 const now = () => audio ? audio.currentTime : base + (playing ? (performance.now() - clk) / 1000 * rate : 0);
 $('rt').onchange = e => { const was = now(); rate = +e.target.value; if (audio) audio.playbackRate = rate; else { base = was; clk = performance.now(); } };
 function duration() { return audio && isFinite(audio.duration) ? audio.duration : chart.end; }
-function play() { if (audio) audio.play(); else clk = performance.now(); playing = true; $('pp').textContent = 'Pause'; }
+function seekTo(v) { if (audio) audio.currentTime = v; else { base = v; clk = performance.now(); } }
+function play() {
+  if (now() >= duration() - 0.05) seekTo(0);   // replay after the end (audio restarts itself, the internal clock does not)
+  if (audio) { const a = audio; a.play().catch(() => { if (audio === a) { dropAudio(); play(); loop(); } }); } else clk = performance.now();
+  playing = true; $('pp').textContent = 'Pause';
+}
 function stop() { if (!playing) return; if (audio) audio.pause(); else base = now(); playing = false; $('pp').textContent = 'Play'; cancelAnimationFrame(raf); }
 $('pp').onclick = () => { if (playing) { stop(); render(); } else { play(); cancelAnimationFrame(raf); loop(); } };
-$('seek').oninput = e => { const v = +e.target.value; if (audio) audio.currentTime = v; else { base = v; clk = performance.now(); } render(); };
+$('seek').oninput = e => { seekTo(+e.target.value); render(); };
 addEventListener('keydown', e => { if ($('play').hidden) return; if (e.code === 'Space') { e.preventDefault(); $('pp').click(); } else if (e.code === 'KeyF') toggleFs(); });
 $('nf').onchange = $('nc').onchange = () => render();
 
 /* ---------- chart parsing ---------- */
 function parseChart(raw) {
-  if (raw.formatVersion !== 3) throw new Error('only formatVersion 3 is supported (found ' + raw.formatVersion + ')');
+  if (raw.judgeLineList && raw.BPMList) return parseRpe(raw);
+  if (raw.formatVersion !== 3) throw new Error('unsupported chart format (official formatVersion 3 and RPE are supported)');
   let noteCount = 0, end = 0;
   const hits = [];
   const lines = raw.judgeLineList.map((l, li) => {
@@ -176,9 +240,94 @@ function lerpEv(arr, t, ka, kb) {
   return e[ka] + (e[kb] - e[ka]) * Math.max(0, (t - e.s) / (e.e - e.s));
 }
 function pose(L, t) {
+  if (L.rpe) return poseR(L, t);
   const sp = L.sp; let floor = 0;
   const i = lastIdx(sp, t, e => e.s); if (i >= 0) floor = sp[i].f + sp[i].v * (t - sp[i].s);
   return { x: lerpEv(L.mv, t, 'a', 'b'), y: lerpEv(L.mv, t, 'c', 'd'), rot: lerpEv(L.ro, t, 'a', 'b'), a: lerpEv(L.al, t, 'a', 'b'), floor };
+}
+
+/* ---------- RPE charts (Re:PhiEdit) ---------- */
+// Assumptions to tune: speed 1 = 120 px/s of 900 (so 4.5 RPE speed = 1 official speed); RPE rotation is clockwise-positive (flip RPE_ROT if lines spin backwards).
+const RPE_SPD = 1 / 4.5, RPE_ROT = -1;
+const EI = { sine: u => 1 - Math.cos(u * Math.PI / 2), p2: u => u * u, p3: u => u ** 3, p4: u => u ** 4, p5: u => u ** 5,
+  expo: u => u === 0 ? 0 : 2 ** (10 * u - 10), circ: u => 1 - Math.sqrt(1 - u * u), back: u => 2.70158 * u ** 3 - 1.70158 * u * u,
+  elastic: u => u === 0 ? 0 : u === 1 ? 1 : -(2 ** (10 * u - 10)) * Math.sin((u * 10 - 10.75) * 2 * Math.PI / 3),
+  bounce: u => { u = 1 - u; const n = 7.5625, d = 2.75; return 1 - (u < 1 / d ? n * u * u : u < 2 / d ? n * (u -= 1.5 / d) * u + .75 : u < 2.5 / d ? n * (u -= 2.25 / d) * u + .9375 : n * (u -= 2.625 / d) * u + .984375); } };
+const eo = f => u => 1 - f(1 - u), eio = f => u => u < .5 ? f(2 * u) / 2 : 1 - f(2 - 2 * u) / 2;
+const EZ = [null, u => u, eo(EI.sine), EI.sine, eo(EI.p2), EI.p2, eio(EI.sine), eio(EI.p2), eo(EI.p3), EI.p3, eo(EI.p4), EI.p4, eio(EI.p3), eio(EI.p4), eo(EI.p5), EI.p5,
+  eo(EI.expo), EI.expo, eo(EI.circ), EI.circ, eo(EI.back), EI.back, eio(EI.circ),
+  u => { const c = 1.70158 * 1.525; return u < .5 ? (2 * u) ** 2 * ((c + 1) * 2 * u - c) / 2 : ((2 * u - 2) ** 2 * ((c + 1) * (2 * u - 2) + c) + 2) / 2; },
+  u => u === 0 ? 0 : u === 1 ? 1 : 2 ** (-10 * u) * Math.sin((u * 10 - 0.75) * 2 * Math.PI / 3) + 1, EI.elastic, eo(EI.bounce), EI.bounce, eio(EI.bounce),
+  u => { const c = 2 * Math.PI / 4.5; return u === 0 ? 0 : u === 1 ? 1 : u < .5 ? -(2 ** (20 * u - 10) * Math.sin((20 * u - 11.125) * c)) / 2 : 2 ** (-20 * u + 10) * Math.sin((20 * u - 11.125) * c) / 2 + 1; }];
+function bez(p, u) { let lo = 0, hi = 1, s = u; for (let i = 0; i < 20; i++) { const x = 3 * s * (1 - s) ** 2 * p[0] + 3 * s * s * (1 - s) * p[2] + s ** 3; if (x < u) lo = s; else hi = s; s = (lo + hi) / 2; } return 3 * s * (1 - s) ** 2 * p[1] + 3 * s * s * (1 - s) * p[3] + s ** 3; }
+function ezR(e, u) {
+  if (e.bz) return bez(e.bz, u);
+  const f = EZ[e.k] || EZ[1]; if (e.l === 0 && e.r === 1) return f(u);
+  const a = f(e.l), b = f(e.r); return b === a ? 0 : (f(e.l + (e.r - e.l) * u) - a) / (b - a);
+}
+function evAt(arr, t) {
+  if (!arr.length) return 0;
+  const i = lastIdx(arr, t, e => e.s); if (i < 0) return arr[0].a;
+  const e = arr[i]; if (t >= e.e || e.e <= e.s) return e.b;
+  return e.a + (e.b - e.a) * ezR(e, (t - e.s) / (e.e - e.s));
+}
+const evSum = (layers, t) => { let v = 0; for (const a of layers) v += evAt(a, t); return v; };
+function floorAt(S, t) { const i = lastIdx(S, t, e => e.s); if (i < 0) return 0; const g = S[i], d = t - g.s; return g.f + g.a * d + g.k * d * d / 2; }
+function speedSegs(layers) {          // piecewise-linear speed (all layers summed) integrated to a floor position
+  const pts = [...new Set(layers.flatMap(a => a.flatMap(e => [e.s, e.e])))].sort((x, y) => x - y), v = t => evSum(layers, t) * RPE_SPD;
+  const segs = []; let f = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const t0 = pts[i], v0 = v(t0);
+    if (i === pts.length - 1) { segs.push({ s: t0, f, a: v0, k: 0 }); break; }
+    const dt = pts[i + 1] - t0, k = (v(t0 + dt / 2) - v0) / (dt / 2);
+    segs.push({ s: t0, f, a: v0, k }); f += v0 * dt + k * dt * dt / 2;
+  }
+  return segs;
+}
+function poseR(L, t, depth = 0) {
+  let x = evSum(L.mx, t) / 1350 * W, y = evSum(L.my, t) / 900 * H;      // pixels from the screen centre, y up
+  let rot = RPE_ROT * evSum(L.ro, t);
+  const a = Math.max(0, Math.min(1, evSum(L.al, t) / 255));
+  if (L.par && depth < 20) {
+    const P = poseR(L.par, t, depth + 1), r = P.rot * Math.PI / 180, c = Math.cos(r), s = Math.sin(r);
+    [x, y] = [x * c - y * s + (P.x - .5) * W, x * s + y * c + (P.y - .5) * H];
+    if (L.rwf) rot += P.rot;
+  }
+  return { x: x / W + .5, y: y / H + .5, rot, a, floor: floorAt(L.sp, t) };
+}
+function transformR(b, t) {           // noise block = 900x900 texture scaled by scaleX/scaleY, in half-width units
+  const p = poseR(b.rl, t);
+  return { c: [2 * p.x - 1, (2 * p.y - 1) / ASPECT], rot: p.rot, s: [Math.abs(evSum(b.rl.sx, t)) * 900 / 675, Math.abs(evSum(b.rl.sy, t)) * 2 / ASPECT] };
+}
+function parseRpe(raw) {
+  const bt = a => Array.isArray(a) ? a[0] + a[1] / a[2] : +a;
+  const bl = raw.BPMList.map(x => ({ b: bt(x.startTime), bpm: x.bpm })).sort((x, y) => x.b - y.b);
+  bl.forEach((x, i) => { x.s = i ? bl[i - 1].s + (x.b - bl[i - 1].b) * 60 / bl[i - 1].bpm : 0; });
+  const sec = a => { const b = bt(a); let i = 0; while (i + 1 < bl.length && bl[i + 1].b <= b) i++; return bl[i].s + (b - bl[i].b) * 60 / bl[i].bpm; };
+  const evs = a => (a || []).map(e => ({ s: sec(e.startTime), e: sec(e.endTime), a: e.start, b: e.end, k: e.easingType || 1, l: e.easingLeft ?? 0, r: e.easingRight ?? 1, bz: e.bezier ? e.bezierPoints : null })).sort((x, y) => x.s - y.s);
+  const one = v => [{ s: 0, e: 1, a: v, b: v, k: 1, l: 0, r: 1, bz: null }];
+  const all = raw.judgeLineList.map((l, i) => {
+    const lay = k => (l.eventLayers || []).filter(Boolean).map(y => evs(y[k])).filter(a => a.length), ex = l.extended || {};
+    const sx = evs(ex.scaleXEvents), sy = evs(ex.scaleYEvents), m = /^isSubtract([01])/i.exec(l.Texture || '');
+    return { rpe: true, fa: l.father, rwf: l.rotateWithFather !== false, mx: lay('moveXEvents'), my: lay('moveYEvents'), ro: lay('rotateEvents'), al: lay('alphaEvents'),
+      sp: speedSegs(lay('speedEvents')), sx: [sx.length ? sx : one(1)], sy: [sy.length ? sy : one(1)], sub: !!m && m[1] === '1', block: !!m, notes: [], src: l };
+  });
+  all.forEach((L, i) => { L.par = L.fa >= 0 && L.fa !== i ? all[L.fa] : null; });
+  let noteCount = 0, end = 0; const hits = [], TY = [0, 1, 3, 4, 2];       // RPE: 1 tap, 2 hold, 3 flick, 4 drag
+  for (const L of all) {
+    if (L.block) continue;
+    for (const n of L.src.notes || []) {
+      const t0 = sec(n.startTime), t1 = sec(n.endTime), hold = n.type === 2;
+      const note = { type: TY[n.type] || 1, time: t0, pos: n.positionX / 75.9375, hold: hold ? Math.max(0, t1 - t0) : 0, speed: n.speed ?? 1, floor: floorAt(L.sp, t0), below: n.above === 2, fe: hold ? floorAt(L.sp, t1) : undefined };
+      L.notes.push(note); end = Math.max(end, t1);
+      if (!n.isFake) { noteCount++; hits.push({ t: t0, L, pos: note.pos }); }
+    }
+    L.notes.sort((a, b) => a.time - b.time);
+  }
+  hits.sort((a, b) => a.t - b.t);
+  const meta = raw.META || {};
+  return { lines: all.filter(L => !L.block), hits, noteCount, end: Math.max(end + 3, meta.duration || 0), offset: (meta.offset || 0) / 1000,
+    blocks: all.filter(L => L.block).map(L => ({ rl: L, sub: L.sub })) };
 }
 
 /* ---------- noise field (blockAreaList) ---------- */
@@ -202,8 +351,9 @@ function ease(k, u) {
 }
 const norm = (a, b, t) => b > a ? (t - a) / (b - a) : 1;
 const li = (arr, t) => lastIdx(arr, t, e => e.t);
-function phase(b, t) { return t < b.ap || t >= b.dp ? 0 : (t >= b.en && t < b.di ? 2 : 1); } // 0 hidden, 1 disabled(warning), 2 active
+function phase(b, t) { if (b.rl) { const a = poseR(b.rl, t).a; return a > 0.7 ? 2 : a > 0.02 ? 1 : 0; } return t < b.ap || t >= b.dp ? 0 : (t >= b.en && t < b.di ? 2 : 1); } // 0 hidden, 1 disabled(warning), 2 active
 function transform(b, t) {
+  if (b.rl) return transformR(b, t);
   const P = (x, y) => [2 * x - 1, (2 * y - 1) / ASPECT];
   const bl = P(b.bl.x, b.bl.y), tr = P(b.tr.x, b.tr.y);
   const bw = tr[0] - bl[0], bh = tr[1] - bl[1];
@@ -256,7 +406,7 @@ function renderField(t) {
   const draw = b => {
     const tf = transform(b, t), ph = phase(b, t);
     mctx.save();
-    mctx.globalAlpha = ph === 2 ? 1 : 0.3 * Math.min(1, (t - b.ap) / 0.5);
+    mctx.globalAlpha = ph === 2 ? 1 : b.rl ? 0.3 : 0.3 * Math.min(1, (t - b.ap) / 0.5);
     mctx.translate((tf.c[0] + 1) / 2 * MW, MH / 2 - tf.c[1] * k);
     mctx.rotate(-tf.rot * Math.PI / 180);
     mctx.fillStyle = '#fff';
@@ -293,13 +443,14 @@ const NOTE_COL = { 1: '#4cc2ff', 2: '#ffe97a', 3: '#4cc2ff', 4: '#ff5c7a' };
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
 function drawNote(n, t, floor) {
   const sgn = n.below ? 1 : -1;
-  let d = (n.floor - floor) * (n.type === 3 ? 1 : n.speed);   // hold heads scroll at speed 1; note speed only scales the body
+  let d = (n.floor - floor) * (n.type === 3 && n.fe === undefined ? 1 : n.speed);   // hold heads scroll at speed 1; note speed only scales the body
   ctx.fillStyle = NOTE_COL[n.type] || '#fff';
   const x = n.pos * POS_K;
   if (n.type === 3) {
     const endT = n.time + n.hold; if (t > endT) return;
     let len = n.hold * n.speed;
-    if (t >= n.time) { len = (endT - t) * n.speed; d = 0; }
+    if (n.fe !== undefined) len = Math.max(0, n.fe - Math.max(n.floor, floor)) * n.speed;   // RPE: body spans the speed integral
+    if (t >= n.time) { if (n.fe === undefined) len = (endT - t) * n.speed; d = 0; }
     if (d * U > H * 2.5) return;
     const y1 = sgn * d * U, y2 = sgn * (d + len) * U;
     ctx.globalAlpha = 0.7; ctx.fillRect(x - NOTE_W * 0.42, Math.min(y1, y2), NOTE_W * 0.84, Math.abs(y2 - y1)); ctx.globalAlpha = 1;
@@ -312,7 +463,7 @@ function drawNote(n, t, floor) {
 function drawHits(t) {
   const h = chart.hits; let i = lastIdx(h, t - 0.3, e => e.t) + 1;
   for (; i < h.length && h[i].t <= t; i++) {
-    const e = h[i], L = chart.lines[e.li], p = pose(L, e.t), k = (t - e.t) / 0.3;
+    const e = h[i], L = e.L || chart.lines[e.li], p = pose(L, e.t), k = (t - e.t) / 0.3;
     const lx = e.pos * POS_K, a = -p.rot * Math.PI / 180;
     ctx.globalAlpha = 1 - k; ctx.strokeStyle = '#ffe9a8'; ctx.lineWidth = 4;
     ctx.beginPath(); ctx.arc(p.x * W + lx * Math.cos(a), (1 - p.y) * H + lx * Math.sin(a), 20 + 50 * k, 0, 7); ctx.stroke();
