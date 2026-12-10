@@ -318,7 +318,8 @@ function parseRpe(raw) {
     if (L.block) continue;
     for (const n of L.src.notes || []) {
       const t0 = sec(n.startTime), t1 = sec(n.endTime), hold = n.type === 2;
-      const note = { type: TY[n.type] || 1, time: t0, pos: n.positionX / 75.9375, hold: hold ? Math.max(0, t1 - t0) : 0, speed: n.speed ?? 1, floor: floorAt(L.sp, t0), below: n.above === 2, fe: hold ? floorAt(L.sp, t1) : undefined };
+      const note = { type: TY[n.type] || 1, time: t0, pos: n.positionX / 75.9375, hold: hold ? Math.max(0, t1 - t0) : 0, speed: n.speed ?? 1, floor: floorAt(L.sp, t0), below: n.above !== 1, fe: hold ? floorAt(L.sp, t1) : undefined,
+        vt: n.visibleTime < 1e5 ? n.visibleTime : undefined, sz: n.size ?? 1, yo: n.yOffset || 0 };
       L.notes.push(note); end = Math.max(end, t1);
       if (!n.isFake) { noteCount++; hits.push({ t: t0, L, pos: note.pos }); }
     }
@@ -442,7 +443,8 @@ function renderField(t) {
 const NOTE_COL = { 1: '#4cc2ff', 2: '#ffe97a', 3: '#4cc2ff', 4: '#ff5c7a' };
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
 function drawNote(n, t, floor) {
-  const sgn = n.below ? 1 : -1;
+  if (n.vt !== undefined && t < n.time - n.vt) return;      // RPE visibleTime: note only shows shortly before its hit
+  const sgn = n.below ? 1 : -1, NW = NOTE_W * (n.sz || 1), yo = sgn * (n.yo || 0) / 900 * H;   // RPE size and yOffset
   let d = (n.floor - floor) * (n.type === 3 && n.fe === undefined ? 1 : n.speed);   // hold heads scroll at speed 1; note speed only scales the body
   ctx.fillStyle = NOTE_COL[n.type] || '#fff';
   const x = n.pos * POS_K;
@@ -452,13 +454,13 @@ function drawNote(n, t, floor) {
     if (n.fe !== undefined) len = Math.max(0, n.fe - Math.max(n.floor, floor)) * n.speed;   // RPE: body spans the speed integral
     if (t >= n.time) { if (n.fe === undefined) len = (endT - t) * n.speed; d = 0; }
     if (d * U > H * 2.5) return;
-    const y1 = sgn * d * U, y2 = sgn * (d + len) * U;
-    ctx.globalAlpha = 0.7; ctx.fillRect(x - NOTE_W * 0.42, Math.min(y1, y2), NOTE_W * 0.84, Math.abs(y2 - y1)); ctx.globalAlpha = 1;
-    rr(x - NOTE_W / 2, y1 - NOTE_H / 2, NOTE_W, NOTE_H, 4);
+    const y1 = sgn * d * U + yo, y2 = sgn * (d + len) * U + yo;
+    ctx.globalAlpha = 0.7; ctx.fillRect(x - NW * 0.42, Math.min(y1, y2), NW * 0.84, Math.abs(y2 - y1)); ctx.globalAlpha = 1;
+    rr(x - NW / 2, y1 - NOTE_H / 2, NW, NOTE_H, 4);
     return;
   }
   if (t > n.time || d < 0 || d * U > H * 2.5) return;
-  rr(x - NOTE_W / 2, sgn * d * U - NOTE_H / 2, NOTE_W, NOTE_H, 4);
+  rr(x - NW / 2, sgn * d * U + yo - NOTE_H / 2, NW, NOTE_H, 4);
 }
 function drawHits(t) {
   const h = chart.hits; let i = lastIdx(h, t - 0.3, e => e.t) + 1;
