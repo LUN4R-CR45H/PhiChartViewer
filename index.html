@@ -218,7 +218,7 @@ function play() {
   if (audio) { const a = audio; a.play().catch(() => { if (audio === a) { dropAudio(); play(); loop(); } }); } else clk = performance.now();
   playing = true; $('pp').textContent = 'Pause';
 }
-function stop() { if (!playing) return; if (audio) audio.pause(); else base = now(); playing = false; $('pp').textContent = 'Play'; cancelAnimationFrame(raf); }
+function stop() { cancelSounds(); if (!playing) return; if (audio) audio.pause(); else base = now(); playing = false; $('pp').textContent = 'Play'; cancelAnimationFrame(raf); }
 $('pp').onclick = () => { if (AC && AC.state === 'suspended') AC.resume(); if (playing) { stop(); render(); } else { play(); cancelAnimationFrame(raf); loop(); } };
 $('seek').oninput = e => { seekTo(+e.target.value); render(); };
 addEventListener('keydown', e => { if ($('play').hidden) return; if (e.code === 'Space') { e.preventDefault(); $('pp').click(); } else if (e.code === 'KeyF') toggleFs(); });
@@ -471,19 +471,25 @@ function renderField(t) {
 
 /* ---------- drawing ---------- */
 const NOTE_COL = { 1: '#4cc2ff', 2: '#ffe97a', 3: '#4cc2ff', 4: '#ff5c7a' };
-let SIM = false, hl = false;      // SIM: highlight notes that must be hit at the same time (gold, white outline)
+let SIM = false, hl = false, hlDrag = false;      // SIM: highlight notes that must be hit at the same time (yellow glow)
 $('sm').onchange = e => { SIM = e.target.checked; render(); };
 function markSimul(c) {
   const g = new Map();
   for (const L of c.lines) for (const n of L.notes) if (!n.fk) { const k = Math.round(n.time * 1000); (g.get(k) || g.set(k, []).get(k)).push(n); }
   for (const a of g.values()) if (a.length > 1) for (const n of a) n.sim = true;
 }
-function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); if (hl) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke(); } }
+function rr(x, y, w, h, r) {
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r);
+  if (!hl) { ctx.fill(); return; }
+  ctx.save(); ctx.shadowColor = hlDrag ? '#fff04d' : '#ffd21f'; ctx.shadowBlur = hlDrag ? 34 : 20;   // glow along every side and corner, stronger on yellow drag notes
+  for (let i = hlDrag ? 3 : 2; i--;) ctx.fill();
+  ctx.restore(); ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#ffe566'; ctx.stroke();
+}
 function drawNote(n, t, floor) {
   if (n.al === 0 || (n.vt !== undefined && t < n.time - n.vt)) return;      // RPE note alpha 0 = invisible      // RPE visibleTime: note only shows shortly before its hit
   const sgn = n.below ? 1 : -1, NW = NOTE_W * (n.sz || 1), yo = sgn * (n.yo || 0) / 900 * H;   // RPE size and yOffset
   let d = (n.floor - floor) * (n.type === 3 && n.fe === undefined ? 1 : n.speed);   // hold heads scroll at speed 1; note speed only scales the body
-  hl = SIM && !!n.sim; ctx.fillStyle = hl ? '#ffc933' : NOTE_COL[n.type] || '#fff'; ctx.globalAlpha = n.al ?? 1;
+  hl = SIM && !!n.sim; hlDrag = n.type === 2; ctx.fillStyle = NOTE_COL[n.type] || '#fff'; ctx.globalAlpha = n.al ?? 1;
   const x = n.pos * POS_K;
   if (n.type === 3) {
     const endT = n.time + n.hold; if (t > endT) return;
@@ -527,23 +533,35 @@ function render() {
   $('tm').textContent = f(Math.max(0, now())) + ' / ' + f(dur);
   if (document.activeElement !== $('seek')) $('seek').value = now();
 }
-/* ---------- hit sounds (synthesised click, one per frame batch) ---------- */
-let SND = false, AC = null, sndT = 0;
+/* ---------- hit sounds: clicks are scheduled ahead on the audio clock so they land exactly on the note time ---------- */
+let SND = false, AC = null, sndT = -1, lastT = 0, rawPrev = 0, rawPerf = 0, startRaw = 0, pend = [];
+const LOOKAHEAD = 0.12;
 $('snd').onchange = e => { SND = e.target.checked; if (SND) { AC = AC || new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); } };
-function hitClick(n) {
-  const o = AC.createOscillator(), g = AC.createGain(), a = AC.currentTime;
-  o.type = 'triangle'; o.frequency.setValueAtTime(1400, a); o.frequency.exponentialRampToValueAtTime(500, a + 0.06);
-  g.gain.setValueAtTime(0.12 + 0.05 * n, a); g.gain.exponentialRampToValueAtTime(0.001, a + 0.08);
-  o.connect(g); g.connect(AC.destination); o.start(a); o.stop(a + 0.09);
+function hitClick(n, when) {
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = 'triangle'; o.frequency.setValueAtTime(1400, when); o.frequency.exponentialRampToValueAtTime(500, when + 0.06);
+  g.gain.setValueAtTime(0.12 * Math.min(n, 3), when); g.gain.exponentialRampToValueAtTime(0.001, when + 0.08);   // n notes at once: n times louder (max 3x)
+  o.connect(g); g.connect(AC.destination); o.start(when); o.stop(when + 0.09); pend.push({ g, when });
 }
+function cancelSounds() { for (const p of pend) p.g.disconnect(); pend = []; sndT = -1; }
 function hitSound() {
-  const t = now() - chart.offset;
-  if (playing && AC && t > sndT && t - sndT < 0.25) {        // a bigger jump is a seek: stay silent
-    const h = chart.hits; let i = lastIdx(h, sndT, e => e.t) + 1, n = 0;
-    for (; i < h.length && h[i].t <= t; i++) n++;
-    if (n) hitClick(Math.min(n, 3));
+  if (!playing || !AC) { sndT = -1; return; }
+  const raw = now() - chart.offset, pf = performance.now();
+  if (raw !== rawPrev) { rawPrev = raw; rawPerf = pf; }              // currentTime can update in coarse steps: extrapolate between steps (max 50 ms)
+  const t = raw + Math.min((pf - rawPerf) / 1000 * rate, 0.05), jump = Math.abs(raw - lastT) > 0.3 || raw < lastT;
+  if (jump) cancelSounds();                       // seek: drop clicks scheduled for the old position
+  if (sndT < 0) { sndT = t; startRaw = raw; }
+  lastT = raw;
+  if (audio && raw - startRaw < 0.15 * rate) return;   // the music clock runs ahead of what is audible for ~100 ms after (re)starting: let it settle
+  const upto = t + LOOKAHEAD, h = chart.hits, ac = AC.currentTime;
+  pend = pend.filter(q => q.when > ac - 0.2);
+  for (let i = lastIdx(h, sndT, e => e.t) + 1; i < h.length && h[i].t <= upto;) {
+    const k = Math.round(h[i].t * 1000); let j = i;
+    while (j < h.length && Math.round(h[j].t * 1000) === k) j++;
+    if (h[i].t >= t - 0.03) hitClick(j - i, Math.max(ac, ac + (h[i].t - t) / rate));
+    i = j;
   }
-  sndT = t;
+  sndT = upto;
 }
 function loop() { render(); if (SND) hitSound(); if (playing && now() < duration()) raf = requestAnimationFrame(loop); else if (playing) stop(); }
 setAspect(16, 9);
