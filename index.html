@@ -23,8 +23,12 @@ a{color:var(--acc)}
 #msg{color:#ff8a8a;min-height:1.4em;margin-top:10px}
 #play{padding:10px}
 #stage{max-width:1100px;margin:0 auto}
-canvas:fullscreen{width:100vw;height:100vh;object-fit:contain;border-radius:0}
-canvas:-webkit-full-screen{width:100vw;height:100vh;object-fit:contain;border-radius:0}
+#stage{position:relative}
+#stage:fullscreen,#stage:-webkit-full-screen{max-width:none;width:100vw;height:100vh;margin:0;background:#000;display:flex;align-items:center;justify-content:center;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+#stage:fullscreen canvas,#stage:-webkit-full-screen canvas{width:100vw;height:100vh;object-fit:contain;border-radius:0}
+#stage:fullscreen .bar,#stage:-webkit-full-screen .bar{display:none}
+#fsbox{position:absolute;top:12px;left:12px;display:flex;gap:10px;z-index:5}
+#fsbox[hidden]{display:none}
 canvas{display:block;width:100%;height:auto;background:#000;border-radius:10px;aspect-ratio:16/9}
 .bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
 .bar input[type=range]{flex:1;min-width:160px}
@@ -64,6 +68,7 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
 <section id="play" hidden>
   <div id="stage">
     <canvas id="cv" width="1280" height="720"></canvas>
+    <div id="fsbox" hidden><button id="fsp" class="primary">Resume</button><button id="fsx">Exit fullscreen</button></div>
     <div class="bar">
       <button id="pp">Play</button>
       <input id="seek" type="range" min="0" max="100" step="0.01" value="0">
@@ -71,11 +76,13 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
     </div>
     <div class="bar">
       <label><input id="nf" type="checkbox" checked> Noise field</label>
+      <label><input id="sm" type="checkbox"> Simultaneous notes</label>
+      <label><input id="snd" type="checkbox"> Hit sounds</label>
       <label>Speed
         <select id="rt"><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
       </label>
       <label>Aspect
-        <select id="ar"><option value="16:9">16:9</option><option value="16:10">16:10</option><option value="3:4">3:4</option><option value="3:2">3:2</option></select>
+        <select id="ar"><option value="16:9">16:9</option><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="3:2">3:2</option></select>
       </label>
       <button id="fs">Fullscreen</button>
       <label>Color
@@ -114,7 +121,7 @@ $('pkgFile').onchange = async e => {
 };
 async function openChart(chartText, audioBlob) {
   say('');
-  try { chart = parseChart(JSON.parse(await chartText)); }
+  try { chart = parseChart(JSON.parse(await chartText)); markSimul(chart); }
   catch (e) { say('Could not read the chart: ' + e.message); return; }
   stop();
   if (audio) { audio.pause(); URL.revokeObjectURL(audio.src); }
@@ -182,13 +189,24 @@ function setAspect(aw, ah) {
   mask.width = out.width = MW; mask.height = out.height = MH;
   if (chart) render();
 }
+const isFs = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
 function toggleFs() {
-  if (document.fullscreenElement || document.webkitFullscreenElement) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
-  else (cv.requestFullscreen || cv.webkitRequestFullscreen).call(cv);
+  const st = $('stage');
+  if (isFs()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  else (st.requestFullscreen || st.webkitRequestFullscreen).call(st);
 }
 $('ar').onchange = e => { const [a, b] = e.target.value.split(':').map(Number); setAspect(a, b); };
 $('fs').onclick = toggleFs;
-cv.onclick = () => { if (document.fullscreenElement || document.webkitFullscreenElement) $('pp').click(); };
+// Fullscreen has no tap-to-pause (it clashes with touch play). Double tap/click the top-left corner to pause and reveal Resume / Exit.
+let lastTap = 0;
+$('stage').addEventListener('pointerdown', e => {
+  if (!isFs() || e.target.closest('#fsbox') || e.clientX > 100 || e.clientY > 100) { lastTap = 0; return; }
+  const n = performance.now();
+  if (n - lastTap < 450) { lastTap = 0; if (playing) $('pp').click(); $('fsbox').hidden = false; } else lastTap = n;
+});
+$('fsp').onclick = () => { $('pp').click(); $('fsbox').hidden = true; };
+$('fsx').onclick = toggleFs;
+for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(ev, () => { if (!isFs()) $('fsbox').hidden = true; });
 
 /* ---------- clock ---------- */
 const now = () => audio ? audio.currentTime : base + (playing ? (performance.now() - clk) / 1000 * rate : 0);
@@ -201,7 +219,7 @@ function play() {
   playing = true; $('pp').textContent = 'Pause';
 }
 function stop() { if (!playing) return; if (audio) audio.pause(); else base = now(); playing = false; $('pp').textContent = 'Play'; cancelAnimationFrame(raf); }
-$('pp').onclick = () => { if (playing) { stop(); render(); } else { play(); cancelAnimationFrame(raf); loop(); } };
+$('pp').onclick = () => { if (AC && AC.state === 'suspended') AC.resume(); if (playing) { stop(); render(); } else { play(); cancelAnimationFrame(raf); loop(); } };
 $('seek').oninput = e => { seekTo(+e.target.value); render(); };
 addEventListener('keydown', e => { if ($('play').hidden) return; if (e.code === 'Space') { e.preventDefault(); $('pp').click(); } else if (e.code === 'KeyF') toggleFs(); });
 $('nf').onchange = $('nc').onchange = () => render();
@@ -267,7 +285,7 @@ function ezR(e, u) {
 }
 function evAt(arr, t) {
   if (!arr.length) return 0;
-  const i = lastIdx(arr, t, e => e.s); if (i < 0) return arr[0].a;
+  const i = lastIdx(arr, t, e => e.s); if (i < 0) return arr.d !== undefined ? arr.d : arr[0].a;
   const e = arr[i]; if (t >= e.e || e.e <= e.s) return e.b;
   return e.a + (e.b - e.a) * ezR(e, (t - e.s) / (e.e - e.s));
 }
@@ -324,7 +342,7 @@ function parseRpe(raw) {
     for (const n of L.src.notes || []) {
       const t0 = sec(n.startTime), t1 = sec(n.endTime), hold = n.type === 2;
       const note = { type: TY[n.type] || 1, time: t0, pos: n.positionX / 75.9375, hold: hold ? Math.max(0, t1 - t0) : 0, speed: n.speed ?? 1, floor: floorAt(L.sp, t0), below: n.above !== 1, fe: hold ? floorAt(L.sp, t1) : undefined,
-        vt: n.visibleTime < 1e5 ? n.visibleTime : undefined, sz: n.size ?? 1, yo: n.yOffset || 0, al: n.alpha === undefined ? 1 : n.alpha / 255 };
+        vt: n.visibleTime < 1e5 ? n.visibleTime : undefined, sz: n.size ?? 1, yo: n.yOffset || 0, al: n.alpha === undefined ? 1 : n.alpha / 255, fk: !!n.isFake };
       L.notes.push(note); end = Math.max(end, t1);
       if (!n.isFake) { noteCount++; hits.push({ t: t0, L, pos: note.pos }); }
     }
@@ -332,10 +350,10 @@ function parseRpe(raw) {
   }
   hits.sort((a, b) => a.t - b.t);
   const nb = (raw.blockAreaList || []).map(b => {       // RPE-native noise areas: rectangle * scale, moved/rotated by events, shown between appear/disappear, solid inside activeIntervals
-    const sc = k => { const a = evs(b[k]); return [a.length ? a : one(1)]; };
+    const dv = (a, d) => (a.d = d, a), sc = k => { const a = evs(b[k]); return [a.length ? dv(a, 1) : one(1)]; };
     return { rb: true, sub: !!b.isInvert, bl: b.bottomLeft || { x: -1, y: -1 }, tr: b.topRight || { x: 1, y: 1 }, ap: sec(b.appearTime), dp: sec(b.disappearTime),
       iv: (b.activeIntervals || []).map(a => ({ s: sec(a.startTime), e: sec(a.endTime), f: a.readyFlash || 0 })),
-      mx: [evs(b.moveXEvents)], my: [evs(b.moveYEvents)], ro: [evs(b.rotateEvents)], sx: sc('scaleXEvents'), sy: sc('scaleYEvents') };
+      mx: [dv(evs(b.moveXEvents), 0)], my: [dv(evs(b.moveYEvents), 0)], ro: [dv(evs(b.rotateEvents), 0)], sx: sc('scaleXEvents'), sy: sc('scaleYEvents') };
   });
   const meta = raw.META || {};
   return { lines: all.filter(L => !L.block && !(L.ui && !L.notes.length)), hits, color: (all.find(L => L.block && L.col) || {}).col || null, noteCount, end: Math.max(end + 3, meta.duration || 0), offset: (meta.offset || 0) / 1000,
@@ -453,12 +471,19 @@ function renderField(t) {
 
 /* ---------- drawing ---------- */
 const NOTE_COL = { 1: '#4cc2ff', 2: '#ffe97a', 3: '#4cc2ff', 4: '#ff5c7a' };
-function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
+let SIM = false, hl = false;      // SIM: highlight notes that must be hit at the same time (gold, white outline)
+$('sm').onchange = e => { SIM = e.target.checked; render(); };
+function markSimul(c) {
+  const g = new Map();
+  for (const L of c.lines) for (const n of L.notes) if (!n.fk) { const k = Math.round(n.time * 1000); (g.get(k) || g.set(k, []).get(k)).push(n); }
+  for (const a of g.values()) if (a.length > 1) for (const n of a) n.sim = true;
+}
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); if (hl) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke(); } }
 function drawNote(n, t, floor) {
   if (n.al === 0 || (n.vt !== undefined && t < n.time - n.vt)) return;      // RPE note alpha 0 = invisible      // RPE visibleTime: note only shows shortly before its hit
   const sgn = n.below ? 1 : -1, NW = NOTE_W * (n.sz || 1), yo = sgn * (n.yo || 0) / 900 * H;   // RPE size and yOffset
   let d = (n.floor - floor) * (n.type === 3 && n.fe === undefined ? 1 : n.speed);   // hold heads scroll at speed 1; note speed only scales the body
-  ctx.fillStyle = NOTE_COL[n.type] || '#fff'; ctx.globalAlpha = n.al ?? 1;
+  hl = SIM && !!n.sim; ctx.fillStyle = hl ? '#ffc933' : NOTE_COL[n.type] || '#fff'; ctx.globalAlpha = n.al ?? 1;
   const x = n.pos * POS_K;
   if (n.type === 3) {
     const endT = n.time + n.hold; if (t > endT) return;
@@ -502,7 +527,25 @@ function render() {
   $('tm').textContent = f(Math.max(0, now())) + ' / ' + f(dur);
   if (document.activeElement !== $('seek')) $('seek').value = now();
 }
-function loop() { render(); if (playing && now() < duration()) raf = requestAnimationFrame(loop); else if (playing) stop(); }
+/* ---------- hit sounds (synthesised click, one per frame batch) ---------- */
+let SND = false, AC = null, sndT = 0;
+$('snd').onchange = e => { SND = e.target.checked; if (SND) { AC = AC || new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); } };
+function hitClick(n) {
+  const o = AC.createOscillator(), g = AC.createGain(), a = AC.currentTime;
+  o.type = 'triangle'; o.frequency.setValueAtTime(1400, a); o.frequency.exponentialRampToValueAtTime(500, a + 0.06);
+  g.gain.setValueAtTime(0.12 + 0.05 * n, a); g.gain.exponentialRampToValueAtTime(0.001, a + 0.08);
+  o.connect(g); g.connect(AC.destination); o.start(a); o.stop(a + 0.09);
+}
+function hitSound() {
+  const t = now() - chart.offset;
+  if (playing && AC && t > sndT && t - sndT < 0.25) {        // a bigger jump is a seek: stay silent
+    const h = chart.hits; let i = lastIdx(h, sndT, e => e.t) + 1, n = 0;
+    for (; i < h.length && h[i].t <= t; i++) n++;
+    if (n) hitClick(Math.min(n, 3));
+  }
+  sndT = t;
+}
+function loop() { render(); if (SND) hitSound(); if (playing && now() < duration()) raf = requestAnimationFrame(loop); else if (playing) stop(); }
 setAspect(16, 9);
 </script>
 </body>
