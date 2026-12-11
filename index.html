@@ -32,6 +32,7 @@ a{color:var(--acc)}
 canvas{display:block;width:100%;height:auto;background:#000;border-radius:10px;aspect-ratio:16/9}
 .bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
 .bar input[type=range]{flex:1;min-width:160px}
+.bar input.vol{flex:none;min-width:0;width:90px}
 .bar label{margin:0;font-weight:400;display:flex;gap:6px;align-items:center}
 footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
 </style>
@@ -78,6 +79,8 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
       <label><input id="nf" type="checkbox" checked> Noise field</label>
       <label><input id="sm" type="checkbox"> Simultaneous notes</label>
       <label><input id="snd" type="checkbox"> Hit sounds</label>
+      <label>Music <input id="mv" class="vol" type="range" min="0" max="100" value="100"></label>
+      <label>Hits <input id="hv" class="vol" type="range" min="0" max="200" value="100"></label>
       <label>Speed
         <select id="rt"><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
       </label>
@@ -128,7 +131,7 @@ async function openChart(chartText, audioBlob) {
   audio = null; base = 0; playing = false;
   if (audioBlob) {
     const a = audio = new Audio(URL.createObjectURL(audioBlob));
-    a.playbackRate = rate;
+    a.playbackRate = rate; a.volume = MV;
     a.onloadedmetadata = () => { if (audio === a) $('seek').max = duration(); };
     a.onerror = () => { if (audio === a) dropAudio(); };
   }
@@ -478,12 +481,19 @@ function markSimul(c) {
   for (const L of c.lines) for (const n of L.notes) if (!n.fk) { const k = Math.round(n.time * 1000); (g.get(k) || g.set(k, []).get(k)).push(n); }
   for (const a of g.values()) if (a.length > 1) for (const n of a) n.sim = true;
 }
+const GL = new Map();
+function glowSprite(w, h, r, drag) {       // glow is rendered once per note size and then just blitted (shadowBlur every frame is slow)
+  const key = w + '|' + h + '|' + drag; let c = GL.get(key); if (c) return c;
+  if (GL.size > 48) GL.clear();
+  const P = drag ? 46 : 32; c = document.createElement('canvas'); c.width = Math.ceil(w + 2 * P); c.height = Math.ceil(h + 2 * P); c.pad = P;
+  const g = c.getContext('2d'); g.fillStyle = '#000'; g.shadowColor = drag ? '#fff04d' : '#ffd21f'; g.shadowBlur = drag ? 34 : 20; g.shadowOffsetX = 10000;   // shape drawn off-canvas, only its shadow lands inside
+  g.beginPath(); g.roundRect(P - 10000, P, w, h, r); for (let i = drag ? 3 : 2; i--;) g.fill();
+  GL.set(key, c); return c;
+}
 function rr(x, y, w, h, r) {
   ctx.beginPath(); ctx.roundRect(x, y, w, h, r);
-  if (!hl) { ctx.fill(); return; }
-  ctx.save(); ctx.shadowColor = hlDrag ? '#fff04d' : '#ffd21f'; ctx.shadowBlur = hlDrag ? 34 : 20;   // glow along every side and corner, stronger on yellow drag notes
-  for (let i = hlDrag ? 3 : 2; i--;) ctx.fill();
-  ctx.restore(); ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#ffe566'; ctx.stroke();
+  if (hl) { const gs = glowSprite(w, h, r, hlDrag); ctx.drawImage(gs, x - gs.pad, y - gs.pad); }     // yellow glow along every side and corner, stronger on yellow drag notes
+  ctx.fill(); if (hl) { ctx.lineWidth = 2; ctx.strokeStyle = '#ffe566'; ctx.stroke(); }
 }
 function drawNote(n, t, floor) {
   if (n.al === 0 || (n.vt !== undefined && t < n.time - n.vt)) return;      // RPE note alpha 0 = invisible      // RPE visibleTime: note only shows shortly before its hit
@@ -536,12 +546,19 @@ function render() {
 /* ---------- hit sounds: clicks are scheduled ahead on the audio clock so they land exactly on the note time ---------- */
 let SND = false, AC = null, sndT = -1, lastT = 0, rawPrev = 0, rawPerf = 0, startRaw = 0, pend = [];
 const LOOKAHEAD = 0.12;
-$('snd').onchange = e => { SND = e.target.checked; if (SND) { AC = AC || new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); } };
+let HV = 1, HM = null, MV = 1;       // hit-sound volume (0-200%, 100% = base level) and music volume
+function ensureAC() {
+  if (!AC) { AC = new (window.AudioContext || window.webkitAudioContext)(); HM = AC.createGain(); HM.gain.value = HV; HM.connect(AC.destination); }
+  if (AC.state === 'suspended') AC.resume();
+}
+$('snd').onchange = e => { SND = e.target.checked; if (SND) ensureAC(); };
+$('hv').oninput = e => { HV = e.target.value / 100; if (HM) HM.gain.value = HV; };
+$('mv').oninput = e => { MV = e.target.value / 100; if (audio) audio.volume = MV; };
 function hitClick(n, when) {
   const o = AC.createOscillator(), g = AC.createGain();
   o.type = 'triangle'; o.frequency.setValueAtTime(1400, when); o.frequency.exponentialRampToValueAtTime(500, when + 0.06);
   g.gain.setValueAtTime(0.12 * Math.min(n, 3), when); g.gain.exponentialRampToValueAtTime(0.001, when + 0.08);   // n notes at once: n times louder (max 3x)
-  o.connect(g); g.connect(AC.destination); o.start(when); o.stop(when + 0.09); pend.push({ g, when });
+  o.connect(g); g.connect(HM); o.start(when); o.stop(when + 0.09); pend.push({ g, when });
 }
 function cancelSounds() { for (const p of pend) p.g.disconnect(); pend = []; sndT = -1; }
 function hitSound() {
