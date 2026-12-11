@@ -81,6 +81,7 @@ footer{text-align:center;color:var(--mut);font-size:12px;padding:18px}
       <label><input id="snd" type="checkbox"> Hit sounds</label>
       <label>Music <input id="mv" class="vol" type="range" min="0" max="100" value="100"></label>
       <label>Hits <input id="hv" class="vol" type="range" min="0" max="200" value="100"></label>
+      <label title="Negative = hit sound earlier, positive = later">Hit offset <input id="ho" class="vol" type="range" min="-300" max="300" step="5" value="0"> <span id="hov" class="mut">0 ms</span></label>
       <label>Speed
         <select id="rt"><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
       </label>
@@ -552,8 +553,12 @@ function ensureAC() {
   if (AC.state === 'suspended') AC.resume();
 }
 $('snd').onchange = e => { SND = e.target.checked; if (SND) ensureAC(); };
-$('hv').oninput = e => { HV = e.target.value / 100; if (HM) HM.gain.value = HV; };
-$('mv').oninput = e => { MV = e.target.value / 100; if (audio) audio.volume = MV; };
+let HO = 0;                            // hit-sound offset in real seconds (negative = earlier)
+const store = { get(k, d) { try { const v = localStorage.getItem('pcv.' + k); return v === null ? d : +v; } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem('pcv.' + k, v); } catch (e) {} } };
+$('hv').oninput = e => { HV = e.target.value / 100; if (HM) HM.gain.value = HV; store.set('hv', e.target.value); };
+$('mv').oninput = e => { MV = e.target.value / 100; if (audio) audio.volume = MV; store.set('mv', e.target.value); };
+$('ho').oninput = e => { HO = e.target.value / 1000; $('hov').textContent = (HO > 0 ? '+' : '') + e.target.value + ' ms'; cancelSounds(); store.set('ho', e.target.value); };
+for (const [id, d] of [['mv', 100], ['hv', 100], ['ho', 0]]) { $(id).value = store.get(id, d); $(id).oninput({ target: $(id) }); }   // volumes and offset are remembered on this device
 function hitClick(n, when) {
   const o = AC.createOscillator(), g = AC.createGain();
   o.type = 'triangle'; o.frequency.setValueAtTime(1400, when); o.frequency.exponentialRampToValueAtTime(500, when + 0.06);
@@ -570,12 +575,12 @@ function hitSound() {
   if (sndT < 0) { sndT = t; startRaw = raw; }
   lastT = raw;
   if (audio && raw - startRaw < 0.15 * rate) return;   // the music clock runs ahead of what is audible for ~100 ms after (re)starting: let it settle
-  const upto = t + LOOKAHEAD, h = chart.hits, ac = AC.currentTime;
+  const upto = t + LOOKAHEAD, h = chart.hits, ac = AC.currentTime, hc = HO * rate;     // hc: the offset in chart time
   pend = pend.filter(q => q.when > ac - 0.2);
-  for (let i = lastIdx(h, sndT, e => e.t) + 1; i < h.length && h[i].t <= upto;) {
+  for (let i = lastIdx(h, sndT - hc, e => e.t) + 1; i < h.length && h[i].t + hc <= upto;) {
     const k = Math.round(h[i].t * 1000); let j = i;
     while (j < h.length && Math.round(h[j].t * 1000) === k) j++;
-    if (h[i].t >= t - 0.03) hitClick(j - i, Math.max(ac, ac + (h[i].t - t) / rate));
+    if (h[i].t + hc >= t - 0.03) hitClick(j - i, Math.max(ac, ac + (h[i].t + hc - t) / rate));
     i = j;
   }
   sndT = upto;
